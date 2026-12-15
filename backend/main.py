@@ -1,6 +1,9 @@
+import asyncio
 import sys
 import os
 import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
@@ -14,9 +17,15 @@ load_dotenv(override=True)
 
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from pydantic import BaseModel
 
-from database import init_db, get_db, UserDB, PortfolioDB, AgentResearchLogDB, engine as db_engine
+from database import (
+    init_db, get_db, SessionLocal, UserDB, PortfolioDB, MarketAutoTradeDB,
+    AgentResearchLogDB, engine as db_engine,
+)
 from security import hash_password, verify_password, create_access_token, decode_access_token
 from models import (
     UserCreate, UserLogin, UserResponse, TokenResponse,
@@ -27,7 +36,56 @@ from constants import INDIAN_STOCKS
 from trading_engine import TradingEngine
 from agent_executor import run_research, save_agent_research_log_db
 
-app = FastAPI(title="Quant Trading App")
+market_scheduler = None
+
+
+def run_scheduled_cycle(should_stop):
+    from market_scheduler import logger
+
+    with SessionLocal() as db:
+        user_ids = db.scalars(
+            select(MarketAutoTradeDB.user_id).order_by(MarketAutoTradeDB.user_id)
+        ).all()
+    for user_id in user_ids:
+        if should_stop() or not market_scheduler.is_open(datetime.now(timezone.utc)):
+            break
+        try:
+            with SessionLocal() as db:
+                if db.get(MarketAutoTradeDB, user_id) is None:
+                    continue
+                result = trading_engine_instance.run_auto_cycle_db(db, user_id=user_id)
+                logger.info("Scheduled trading cycle %s, %s trades", result["status"], result.get("count", 0))
+        except Exception:
+            logger.exception("Scheduled trading cycle failed for an account")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global market_scheduler
+    if os.getenv("VERCEL"):
+        yield
+        return
+
+    from market_scheduler import MarketScheduler
+
+    await asyncio.to_thread(_db_init_thread.join)
+    stop = asyncio.Event()
+    market_scheduler = MarketScheduler(lambda: run_scheduled_cycle(stop.is_set))
+    task = asyncio.create_task(market_scheduler.run(stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+        market_scheduler = None
+
+
+app = FastAPI(title="Quant Trading App", lifespan=lifespan)
+
+
+def require_manual_bot_mode(db: Session, user_id: str):
+    if market_scheduler and db.get(MarketAutoTradeDB, user_id):
+        raise HTTPException(status_code=409, detail="Turn off market-hours scheduling to run the bot manually.")
 
 # Initialize database schema safely — run in a thread with timeout
 # so Supabase connection issues never freeze uvicorn startup
@@ -181,19 +239,24 @@ def run_strategy(ticker: str, quantity: int = 5):
 
 @app.post("/api/auto/start")
 @app.post("/auto/start")
-async def start_auto(current_user: UserResponse = Depends(get_current_user)):
+async def start_auto(current_user: UserResponse = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_manual_bot_mode(db, current_user.id)
+    if trading_engine_instance.is_running and trading_engine_instance.auto_user_id != current_user.id:
+        raise HTTPException(status_code=409, detail="Another account is running the manual bot.")
     await trading_engine_instance.start_auto_trading(user_id=current_user.id)
     return {"status": "started", "user_id": current_user.id}
 
 @app.post("/api/auto/stop")
 @app.post("/auto/stop")
-def stop_auto():
-    trading_engine_instance.stop_auto_trading()
+def stop_auto(current_user: UserResponse = Depends(get_current_user)):
+    if trading_engine_instance.auto_user_id == current_user.id:
+        trading_engine_instance.stop_auto_trading()
     return {"status": "stopped"}
 
 @app.post("/api/auto/scan")
 @app.post("/auto/scan")
 def auto_scan(current_user: UserResponse = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_manual_bot_mode(db, current_user.id)
     try:
         result = trading_engine_instance.run_auto_cycle_db(db, user_id=current_user.id)
         return result
@@ -203,8 +266,48 @@ def auto_scan(current_user: UserResponse = Depends(get_current_user), db: Sessio
 
 @app.get("/api/auto/status")
 @app.get("/auto/status")
-def get_auto_status():
-    return {"is_running": trading_engine_instance.is_running}
+def get_auto_status(
+    current_user: Optional[UserResponse] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    scheduled = bool(market_scheduler and current_user and db.get(MarketAutoTradeDB, current_user.id))
+    return {
+        "is_running": bool(current_user and trading_engine_instance.is_running
+                           and trading_engine_instance.auto_user_id == current_user.id),
+        "schedule_available": market_scheduler is not None,
+        "scheduled": scheduled,
+        "market_open": bool(scheduled and market_scheduler.is_open(datetime.now(timezone.utc))),
+    }
+
+
+class MarketScheduleRequest(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/auto/schedule")
+@app.put("/auto/schedule")
+async def set_market_schedule(
+    request: MarketScheduleRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not market_scheduler:
+        raise HTTPException(status_code=503, detail="The market-hours scheduler is unavailable.")
+    if request.enabled:
+        if trading_engine_instance.is_running and trading_engine_instance.auto_user_id == current_user.id:
+            raise HTTPException(status_code=409, detail="Stop the manual bot before enabling market-hours scheduling.")
+        if db.get(MarketAutoTradeDB, current_user.id) is None:
+            db.add(MarketAutoTradeDB(user_id=current_user.id))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                if db.get(MarketAutoTradeDB, current_user.id) is None:
+                    raise
+    else:
+        db.query(MarketAutoTradeDB).filter_by(user_id=current_user.id).delete()
+        db.commit()
+    return {"scheduled": request.enabled}
 
 @app.get("/api/analysis", response_model=AnalysisMetrics)
 @app.get("/analysis", response_model=AnalysisMetrics)

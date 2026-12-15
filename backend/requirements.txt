@@ -2,6 +2,7 @@ fastapi
 uvicorn
 pydantic
 pandas
+pandas-market-calendars>=5.4,<6
 numpy
 yfinance
 python-multipart

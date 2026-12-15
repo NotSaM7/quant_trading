@@ -10,6 +10,11 @@ CREATE TABLE IF NOT EXISTS public.users (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS public.market_auto_trade (
+    user_id VARCHAR PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE
+);
+ALTER TABLE public.market_auto_trade ENABLE ROW LEVEL SECURITY;
+
 -- 2. Create Portfolios Table
 CREATE TABLE IF NOT EXISTS public.portfolios (
     id VARCHAR PRIMARY KEY,

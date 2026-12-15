@@ -5,7 +5,7 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Generator
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, Column, String, Float, Integer, DateTime, ForeignKey, text, UniqueConstraint
+from sqlalchemy import create_engine, Column, String, Float, Integer, DateTime, ForeignKey, text, UniqueConstraint, DDL, event
 from sqlalchemy.engine.url import make_url, URL
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, Session
 
@@ -139,6 +139,19 @@ class UserDB(Base):
     positions = relationship("PositionDB", back_populates="user", cascade="all, delete-orphan")
     trades = relationship("TradeDB", back_populates="user", cascade="all, delete-orphan")
     research_logs = relationship("AgentResearchLogDB", back_populates="user", cascade="all, delete-orphan")
+
+class MarketAutoTradeDB(Base):
+    __tablename__ = "market_auto_trade"
+
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+
+
+event.listen(
+    MarketAutoTradeDB.__table__,
+    "after_create",
+    DDL("ALTER TABLE market_auto_trade ENABLE ROW LEVEL SECURITY").execute_if(dialect="postgresql"),
+)
+
 
 class PortfolioDB(Base):
     __tablename__ = "portfolios"

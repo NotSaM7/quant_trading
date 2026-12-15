@@ -275,6 +275,20 @@ GOOGLE_API_KEY=AIzaSy...
 
 ---
 
+## Local market-hours bot
+
+Run the local backend with one Uvicorn worker. Sign in to the dashboard and
+enable **Auto-trade during market hours**. Each account's choice is saved in
+the configured database. During NSE equity sessions, the backend checks
+enabled accounts each minute and runs their bot cycles in sequence. The PC
+must stay awake and the backend must stay running. Users can close the
+dashboard or sign out.
+
+Turn the switch off to prevent future cycles for that account. A cycle already
+underway can finish. Stop the manual bot before enabling the schedule. Update
+the calendar dependency for exchange holiday and session changes. The
+scheduler pauses in years beyond the installed holiday data.
+
 ## 🌐 Production Deployment (Vercel)
 
 The application is deployed on Vercel using monorepo serverless configuration defined in [`vercel.json`](./vercel.json):

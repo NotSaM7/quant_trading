@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Box, Typography, Table, TableBody, TableCell, TableHead, TableRow, CircularProgress, Snackbar, Alert, Button, Dialog, DialogTitle, DialogContent, DialogActions } from '@mui/material';
+import { Box, Typography, Table, TableBody, TableCell, TableHead, TableRow, CircularProgress, Snackbar, Alert, Button, Dialog, DialogTitle, DialogContent, DialogActions, FormControlLabel, Switch } from '@mui/material';
 import StopIcon from '@mui/icons-material/Stop';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import TradeForm from './TradeForm';
 import Analysis from './Analysis';
 import AgentResearch from './AgentResearch';
-import { getPortfolio, startAutoTrading, stopAutoTrading, getAutoStatus, triggerAutoScan, bookProfit, type PortfolioSummary } from '../api';
+import { getPortfolio, startAutoTrading, stopAutoTrading, getAutoStatus, setMarketSchedule, triggerAutoScan, bookProfit, type PortfolioSummary } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { WelcomeOverlay } from './WelcomeOverlay';
 import { checkMarketGuard, MarketGuardToast, type MarketGuardStatus } from './MarketGuardToast';
@@ -19,6 +19,15 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
     const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
     const [loading, setLoading] = useState<boolean>(true);
     const [autoRunning, setAutoRunning] = useState<boolean>(false);
+    const [scheduleStatus, setScheduleStatus] = useState<{
+        accountId: string | undefined;
+        available: boolean;
+        enabled: boolean;
+        marketOpen: boolean;
+    }>();
+    const [savingSchedule, setSavingSchedule] = useState(false);
+    const accountSchedule = scheduleStatus?.accountId === user?.id ? scheduleStatus : undefined;
+    const autoScheduled = !!accountSchedule?.enabled;
     const [authWarning, setAuthWarning] = useState<string | null>(null);
     const [selectedTicker, setSelectedTicker] = useState<string>('');
 
@@ -51,7 +60,7 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
             setConfirmBookProfitOpen(false);
             await fetchPortfolio();
 
-            // Only start Auto-Trading Bot if it is NOT running already
+            if (autoScheduled) return;
             if (!autoRunning && isAuthenticated) {
                 try {
                     await startAutoTrading();
@@ -83,12 +92,31 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
         }
     };
 
-    const checkAutoStatus = async () => {
+    const checkAutoStatus = async (signal?: AbortSignal) => {
         try {
-            const status = await getAutoStatus();
+            const status = await getAutoStatus(signal);
+            if (signal?.aborted) return;
             setAutoRunning(status.is_running);
+            setScheduleStatus({
+                accountId: user?.id,
+                available: status.schedule_available,
+                enabled: status.scheduled,
+                marketOpen: status.market_open,
+            });
         } catch (e) {
-            console.error(e);
+            if (!signal?.aborted) console.error(e);
+        }
+    };
+
+    const toggleMarketSchedule = async (enabled: boolean) => {
+        setSavingSchedule(true);
+        try {
+            await setMarketSchedule(enabled);
+            await checkAutoStatus();
+        } catch (e: any) {
+            setToastMessage(e.response?.data?.detail || "Could not save your market-hours schedule.");
+        } finally {
+            setSavingSchedule(false);
         }
     };
 
@@ -129,12 +157,13 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
     };
 
     useEffect(() => {
+        const statusRequest = new AbortController();
         fetchPortfolio();
-        checkAutoStatus();
+        checkAutoStatus(statusRequest.signal);
 
         // 60-Second Auto Trading Bot Ticker
         const autoInterval = setInterval(async () => {
-            if (autoRunning && isAuthenticated) {
+            if (autoRunning && !autoScheduled && isAuthenticated) {
                 try {
                     await triggerAutoScan();
                     fetchPortfolio();
@@ -147,14 +176,15 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
         // 5-Second UI Refresh Ticker
         const uiInterval = setInterval(() => {
             fetchPortfolio();
-            checkAutoStatus();
+            checkAutoStatus(statusRequest.signal);
         }, 5000);
 
         return () => {
+            statusRequest.abort();
             clearInterval(autoInterval);
             clearInterval(uiInterval);
         };
-    }, [autoRunning, isAuthenticated]);
+    }, [autoRunning, autoScheduled, isAuthenticated, user?.id]);
 
     const formatCurrency = (value: number | undefined | null) => {
         if (value === undefined || value === null || isNaN(Number(value))) return "₹0.00";
@@ -242,12 +272,15 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
                                 animation: autoRunning ? 'pulse-dot 2s infinite' : 'none'
                             }}
                         />
-                        {autoRunning ? 'AUTO-TRADING ACTIVE · 60s' : 'AUTO-TRADING PAUSED'}
+                        {autoScheduled
+                            ? (accountSchedule?.marketOpen ? 'SCHEDULED · MARKET OPEN' : 'SCHEDULED · MARKET CLOSED')
+                            : (autoRunning ? 'AUTO-TRADING ACTIVE · 60s' : 'AUTO-TRADING PAUSED')}
                     </Box>
                     <Button
                         variant="contained"
                         onClick={toggleAutoTrade}
                         startIcon={autoRunning ? <StopIcon /> : <PlayArrowIcon />}
+                        disabled={autoScheduled || savingSchedule}
                         sx={{
                             px: { xs: 2, sm: 3 },
                             py: 1,
@@ -271,6 +304,16 @@ const Dashboard: React.FC<DashboardProps> = ({ tabIndex = 0 }) => {
                     >
                         {autoRunning ? 'Stop Bot' : 'Start Bot'}
                     </Button>
+                    {isAuthenticated && accountSchedule?.available && (
+                        <FormControlLabel
+                            control={<Switch
+                                checked={autoScheduled}
+                                disabled={savingSchedule || autoRunning}
+                                onChange={(_, enabled) => { void toggleMarketSchedule(enabled); }}
+                            />}
+                            label="Auto-trade during market hours"
+                        />
+                    )}
                     <Button
                         variant="contained"
                         onClick={handleBookProfitClick}

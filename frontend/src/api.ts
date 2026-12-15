@@ -145,10 +145,19 @@ export const triggerAutoScan = async (): Promise<any> => {
     return response.data;
 };
 
-export const getAutoStatus = async (): Promise<{ is_running: boolean }> => {
-    const response = await api.get('/auto/status');
+export const getAutoStatus = async (signal?: AbortSignal): Promise<{
+    is_running: boolean;
+    schedule_available: boolean;
+    scheduled: boolean;
+    market_open: boolean;
+}> => {
+    const response = await api.get('/auto/status', { signal });
     return response.data;
 }
+
+export const setMarketSchedule = async (enabled: boolean): Promise<void> => {
+    await api.put('/auto/schedule', { enabled });
+};
 
 export const bookProfit = async (): Promise<{
     status: string;
